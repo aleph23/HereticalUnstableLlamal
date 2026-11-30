@@ -2,7 +2,9 @@
 
 <img width="128" alt="Heretic logo" src="https://github.com/user-attachments/assets/df5f2840-2f92-4991-aa57-252747d7182e" />
 
-# Heretic
+# Heretical, Unstable, & Llamal
+
+All the forks in one pie. Tasty.
 
 ### Training-free language model modification
 
