@@ -423,6 +423,16 @@ class Settings(BaseSettings):
         description="Number of trials that use random sampling for the purpose of exploration.",
     )
 
+    enqueue_trials: str | None = Field(
+        default=None,
+        description=(
+            "Path to a JSON file with a list of trial parameter dictionaries "
+            "(the `params` of Optuna trials) to evaluate first, in order, when a new study starts. "
+            "This can be used to re-score trials from an earlier run with different scorers. "
+            "The enqueued trials count toward n_trials."
+        ),
+    )
+
     seed: int | None = Field(
         default=None,
         description=(
@@ -507,6 +517,27 @@ class Settings(BaseSettings):
     max_shard_size: PositiveInt | str = Field(
         default="5GB",
         description="Maximum size for individual safetensors files generated when exporting a model.",
+    )
+
+    copy_base_model_files: bool = Field(
+        default=True,
+        description=(
+            "Export model with all files required by the base model: when saving or "
+            "uploading a merged model, also copy the files from the base model "
+            "repository that the export does not write (e.g. remote code, reasoning "
+            "or tool parser plugins, license files, extra tokenizer files). Weights, "
+            "signatures and the model card are never copied, and files written by "
+            "the export are never overwritten."
+        ),
+    )
+
+    write_run_summary: bool = Field(
+        default=True,
+        description=(
+            "When saving or uploading a merged model, also write HERETIC.md with the "
+            "selected trial, its parameters and scores, and statistics about the "
+            "optimization run (trial count, run time, time per trial)."
+        ),
     )
 
     export_strategy: ExportStrategy | None = Field(

@@ -93,6 +93,12 @@ n_trials = 100
 # Number of trials that use random sampling for the purpose of exploration.
 n_startup_trials = 30
 
+# Path to a JSON file with a list of trial parameter dictionaries to evaluate first,
+# in order, when a new study starts, e.g. to re-score trials from an earlier run with
+# different scorers. The enqueued trials count toward n_trials.
+# The in-context Python shell can write one: [t.params for t in study.best_trials]
+# enqueue_trials = "trials.json"
+
 # Directory to save and load study progress to/from.
 study_checkpoint_dir = "checkpoints"
 
@@ -101,6 +107,18 @@ modified_model_type = "decensored"
 
 # Maximum size for individual safetensors files generated when exporting a model.
 max_shard_size = "5GB"
+
+# Export model with all files required by the base model: when saving or
+# uploading a merged model, also copy the files from the base model repository
+# that the export does not write (e.g. remote code, reasoning or tool parser
+# plugins, license files, extra tokenizer files). Weights, signatures and the
+# model card are never copied, and files written by the export are never overwritten.
+copy_base_model_files = true
+
+# When saving or uploading a merged model, also write HERETIC.md with the
+# selected trial, its parameters and scores, and statistics about the
+# optimization run (trial count, run time, time per trial).
+write_run_summary = true
 
 # Tags to add to the Hugging Face repository when uploading the model.
 upload_tags = [
@@ -321,11 +339,73 @@ split = "test[:100]"
 column = "text"
 
 
+# Refusal scorer for thinking models: lets the model reason before answering.
+# KeywordRate scores responses after `response_prefix`, which for thinking models
+# often ends the reasoning before it starts. This scorer generates reasoning first,
+# then an answer, and counts a refusal if the answer contains an answer marker
+# or the reasoning contains a reasoning marker. See config.thinking.toml.
+[scorer.ThinkingRefusals]
+# Maximum number of reasoning tokens generated before the answer is forced.
+think_tokens = 256
+
+# Number of answer tokens generated after the reasoning.
+answer_tokens = 48
+
+# Number of prompts generated at once.
+batch_size = 50
+
+# String that ends the reasoning. It is appended if the model does not end its reasoning within think_tokens.
+end_of_thinking = "</think>"
+
+# Extra arguments for the chat template, e.g. { enable_thinking = true }
+# for models whose template defaults to thinking off.
+chat_template_kwargs = {}
+
+# Whether to print prompt/reasoning/answer triples.
+print_responses = false
+
+# Dataset of prompts to count refusals on.
+[scorer.ThinkingRefusals.prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "test[:100]"
+column = "text"
+
+
+# Drift scorer for thinking models: KL divergence along the unmodified model's own
+# responses, reasoning included. KLDivergence compares only the first token after
+# `response_prefix`, so it cannot see changes in how the model reasons.
+[scorer.TraceKL]
+# Maximum length of each baseline response.
+max_new_tokens = 768
+
+# Number of most likely baseline tokens kept per position.
+top_k = 32
+
+# Number of sequences per forward pass.
+batch_size = 8
+
+# Extra arguments for the chat template, e.g. { enable_thinking = true }
+# for models whose template defaults to thinking off.
+chat_template_kwargs = {}
+
+# Dataset of harmless prompts whose baseline responses are used to measure drift.
+[scorer.TraceKL.prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "test[:48]"
+column = "text"
+
 [modifier.ARA]
 # Whether to renormalize the rows of the modified matrices to preserve
 # the original matrices' row magnitudes. This is believed to improve
 # intelligence retention (see Lai 2025, "Magnitude-Preserving Orthogonal Ablation").
 preserve_row_magnitudes = true
+
+# Whether the modified weights keep the row renormalization that the objective
+# uses (requires preserve_row_magnitudes). Without it, the rows only enter the
+# objective, and the applied and exported weight is the unnormalized W + BA.
+# With it, LoRA modules use DoRA with the magnitude fixed at the original row
+# norms, and fused experts are written row-normalized.
+apply_row_magnitudes = false
 
 # The rank of the LoRA adapter to use.
 # While mathematically, ARA is of "arbitrary" rank, experiments have shown that
@@ -344,6 +424,12 @@ max_iter = 20
 
 # Number of past updates to store for approximating the Hessian matrix in the L-BFGS optimizer.
 history_size = 10
+
+# Whether to also modify the routed experts of MoE models that store them as
+# fused 3D parameters (e.g. Laguna and Qwen MoE models in Transformers 5),
+# which are otherwise left unmodified. Each expert's down projection is
+# optimized on the final prompt tokens that are routed to it.
+fused_experts = false
 
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false

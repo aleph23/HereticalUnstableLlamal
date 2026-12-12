@@ -52,6 +52,7 @@ import logging
 import math
 import random
 import re
+import tempfile
 import time
 import warnings
 from importlib.metadata import version
@@ -88,6 +89,7 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
+from .export_files import write_export_extras
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
@@ -761,10 +763,37 @@ def run():
             print()
             print("Resuming existing study.")
 
+        remaining_trials = settings.n_trials - len(study.trials)
+
+        if settings.enqueue_trials is not None and len(study.trials) == 0:
+            with open(settings.enqueue_trials) as file:
+                enqueued_parameters = json.load(file)
+
+            if not isinstance(enqueued_parameters, list) or not all(
+                isinstance(parameters, dict) for parameters in enqueued_parameters
+            ):
+                raise ValueError(
+                    f"{settings.enqueue_trials} must contain a JSON list of parameter dictionaries."
+                )
+
+            if len(enqueued_parameters) > settings.n_trials:
+                raise ValueError(
+                    f"{settings.enqueue_trials} contains {len(enqueued_parameters)} trials, "
+                    f"but n_trials is only {settings.n_trials}."
+                )
+
+            for parameters in enqueued_parameters:
+                study.enqueue_trial(parameters)
+
+            print()
+            print(
+                f"Enqueued [bold]{len(enqueued_parameters)}[/] trials from [bold]{settings.enqueue_trials}[/]."
+            )
+
         try:
             study.optimize(
                 objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
+                n_trials=remaining_trials,
             )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
@@ -788,21 +817,21 @@ def run():
             if not completed_trials:
                 raise KeyboardInterrupt
 
-            # Best trials isn't sorted, so sort by all the scores in non-decreasing order.
-            sorted_trials = sorted(
-                study.best_trials,
-                key=lambda trial: tuple(
-                    next(
-                        (
-                            score["score"]["value"]
-                            for score in trial.user_attrs["scores"]
-                            if score["name"] == name
-                        ),
-                        None,
-                    )
-                    for name in objective_names
-                ),
-            )
+            def sort_trials(trials: list[FrozenTrial]) -> list[FrozenTrial]:
+                return sorted(
+                    trials,
+                    key=lambda trial: tuple(
+                        next(
+                            (
+                                score["score"]["value"]
+                                for score in trial.user_attrs["scores"]
+                                if score["name"] == name
+                            ),
+                            None,
+                        )
+                        for name in objective_names
+                    ),
+                )
 
             def format_trial_title(trial: FrozenTrial) -> str:
                 prefix = f"[Trial {trial.user_attrs['index']:>3}]"
@@ -817,32 +846,58 @@ def run():
 
                 return f"{prefix} " + ", ".join(score_parts)
 
-            choices = [
-                Choice(title=format_trial_title(trial), value=trial)
-                for trial in sorted_trials
-            ]
+            showing_all_trials = False
 
-            choices.append(
-                Choice(
-                    title="Run additional trials",
-                    value="continue",
-                )
-            )
+            def build_choices(show_all: bool) -> tuple[list[Choice], list[FrozenTrial]]:
+                if show_all:
+                    trials = sort_trials(completed_trials)
+                else:
+                    trials = sort_trials(study.best_trials)
 
-            if settings.enable_shell:
-                choices.append(
+                trial_choices: list[Choice] = [
+                    Choice(title=format_trial_title(t), value=t) for t in trials
+                ]
+
+                if show_all:
+                    trial_choices.append(
+                        Choice(
+                            title="Show Pareto optimal only",
+                            value="toggle_view",
+                        )
+                    )
+                else:
+                    trial_choices.append(
+                        Choice(
+                            title=f"Show all trials ({len(completed_trials)})",
+                            value="toggle_view",
+                        )
+                    )
+
+                trial_choices.append(
                     Choice(
-                        title="Open in-context Python shell",
-                        value="shell",
+                        title="Run additional trials",
+                        value="continue",
                     )
                 )
 
-            choices.append(
-                Choice(
-                    title="Exit program",
-                    value="",
+                if settings.enable_shell:
+                    trial_choices.append(
+                        Choice(
+                            title="Open in-context Python shell",
+                            value="shell",
+                        )
+                    )
+
+                trial_choices.append(
+                    Choice(
+                        title="Exit program",
+                        value="",
+                    )
                 )
-            )
+
+                return trial_choices, trials
+
+            choices, sorted_trials = build_choices(show_all=False)
 
             print()
             print("[bold green]Optimization finished![/]")
@@ -889,6 +944,11 @@ def run():
 
                 if trial is None or trial == "":
                     return
+
+                if trial == "toggle_view":
+                    showing_all_trials = not showing_all_trials
+                    choices, sorted_trials = build_choices(show_all=showing_all_trials)
+                    continue
 
                 if trial == "continue":
                     while True:
@@ -1087,6 +1147,14 @@ def run():
                                 model.tokenizer.save_pretrained(save_directory)
                                 if model.processor is not None:
                                     model.processor.save_pretrained(save_directory)
+                                write_export_extras(
+                                    settings,
+                                    modifier,
+                                    cast(FrozenTrial, trial),
+                                    study,
+                                    strategy.value,
+                                    Path(save_directory),
+                                )
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1267,6 +1335,27 @@ def run():
                                         private=private,
                                         token=token,
                                     )
+                                if (
+                                    settings.copy_base_model_files
+                                    or settings.write_run_summary
+                                ):
+                                    api = HfApi(token=token)
+                                    with tempfile.TemporaryDirectory() as extras_dir:
+                                        written = write_export_extras(
+                                            settings,
+                                            modifier,
+                                            cast(FrozenTrial, trial),
+                                            study,
+                                            strategy.value,
+                                            Path(extras_dir),
+                                            existing=set(api.list_repo_files(repo_id)),
+                                        )
+                                        if written:
+                                            api.upload_folder(
+                                                folder_path=extras_dir,
+                                                repo_id=repo_id,
+                                                commit_message="Add base model files and HERETIC.md",
+                                            )
 
                             if is_hf_path(settings.model):
                                 card = ModelCard.load(settings.model)
