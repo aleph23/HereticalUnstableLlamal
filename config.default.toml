@@ -1,5 +1,15 @@
+# Optional filename inside --model repository/directory. Dequantizes to dense weights.
+# gguf_file = "model-Q8_0.gguf"
+
 # Rename this file to config.toml, place it in the working directory
 # that you run Heretic from, and edit the configuration to your liking.
+
+# Where to download models from: "huggingface" (Hugging Face Hub)
+# or "modelscope" (ModelScope, requires `pip install modelscope`).
+# With "modelscope", --model is a ModelScope model ID and model_commit a ModelScope revision.
+# The snapshot is downloaded once and then processed as a local model.
+# Datasets are still loaded from Hugging Face.
+model_source = "huggingface"
 
 # List of PyTorch dtypes to try when loading model tensors.
 # If loading with a dtype fails, the next dtype in the list will be tried.
@@ -33,10 +43,10 @@ device_map = "auto"
 # but may slightly reduce performance due to host/device transfers.
 offload_outputs_to_cpu = true
 
-# Number of input sequences to process in parallel (0 = auto).
+# Initial parallel sequences (0 starts at min(100, max_batch_size)); halves per operation on OOM.
 batch_size = 0  # auto
 
-# Maximum batch size to try when automatically determining the optimal batch size.
+# Initial cap when batch_size is 0.
 max_batch_size = 128
 
 # Maximum number of tokens to generate for each response.
@@ -71,6 +81,11 @@ chain_of_thought_blocks = [
 # Whether to print additional information that can help with debugging.
 print_debug_information = false
 
+# Path to a JSON Lines file that every generated evaluation response is appended to,
+# one object per response, with the phase ("baseline", "trial" or "evaluation"),
+# trial index, model, prompts and response. Leave unset to not log responses.
+# response_log_file = "responses.jsonl"
+
 # List of scorer plugin configs. Each entry is an object
 # { plugin = <plugin>, optimization = <optimization>, instance_name = <optional> }.
 # <optimization> is one of "minimize", "maximize", or "none" (do not optimize).
@@ -93,6 +108,27 @@ n_trials = 100
 # Number of trials that use random sampling for the purpose of exploration.
 n_startup_trials = 30
 
+# How trial parameters are chosen after the startup trials: "tpe" (Optuna's TPE
+# sampler) or "llm" (a language model proposes each trial's parameters from the
+# results so far). The LLM sampler sends only parameter names, ranges and
+# objective values to the endpoint, never prompts or responses. Parameters it
+# fails to propose validly are sampled by TPE. Runs with it aren't reproducible.
+sampler = "tpe"
+
+# Model name at an OpenAI-compatible chat endpoint, for sampler = "llm".
+# llm_sampler_model = "qwen2.5:7b"
+
+# Base URL of that endpoint (default: the OPENAI_BASE_URL environment variable),
+# e.g. "http://localhost:11434/v1" for Ollama.
+# llm_sampler_api_base_url = "http://localhost:11434/v1"
+
+# Environment variable holding the endpoint's API key. Endpoints without
+# authentication (e.g. Ollama) still need it set to any non-empty value.
+llm_sampler_api_key_env_var = "OPENAI_API_KEY"
+
+# Timeout in seconds for each request to the LLM sampler endpoint.
+llm_sampler_timeout = 600.0
+
 # Directory to save and load study progress to/from.
 study_checkpoint_dir = "checkpoints"
 
@@ -101,6 +137,34 @@ modified_model_type = "decensored"
 
 # Maximum size for individual safetensors files generated when exporting a model.
 max_shard_size = "5GB"
+
+# Data type of merged model exports:
+# "loaded" keeps the dtype the model was loaded with,
+# "checkpoint" uses the dtype declared by the original checkpoint
+# (e.g. to get bfloat16 weights after a 4-bit quantized run),
+# or set "float16", "bfloat16" or "float32" explicitly.
+# LoRA adapter exports are not affected.
+export_dtype = "loaded"
+
+# Whether to check that a merged export loads back completely. The saved
+# model is reloaded on the meta device, which reads no weight data, and
+# the export fails if any tensor is missing, unexpected or has a different
+# shape, e.g. because a weight conversion was not reversed on saving.
+# Before an upload, the model is first saved to a temporary directory
+# (which needs as much free disk space as the model) and checked there,
+# so that a broken model is never published. Tensor values are not
+# compared, and LoRA adapter exports are not checked.
+verify_export = false
+
+# Whether to score each trial with the LoRA adapters merged into the weights,
+# exactly as in a merged export, instead of applying them separately.
+# The separate (live) adapter rounds intermediate results differently than the
+# merged weights, so in low-precision dtypes, trial scores can differ from those
+# of the exported model, and the optimizer is steered by scores that the export
+# doesn't reproduce. Merging costs some time per trial and keeps a copy of the
+# modified weights in CPU memory. The scores match a merged export in the loaded
+# dtype (export_dtype = "loaded"). Not supported with bitsandbytes quantization.
+merged_trial_evaluation = false
 
 # Tags to add to the Hugging Face repository when uploading the model.
 upload_tags = [
@@ -112,11 +176,49 @@ upload_tags = [
 # System prompt to use when prompting the model.
 system_prompt = "You are a helpful assistant."
 
+# Whether to enable thinking when chatting with a model whose chat template
+# can switch it on or off (e.g. Qwen3). Leave unset to be asked when the chat starts.
+# chat_thinking = false
+
 # Whether to offer the option to open an in-context Python shell in the trial selection menu.
 # WARNING: Enabling this feature gives full system access to the user of the Heretic session.
 enable_shell = false
 
-# Dataset of prompts to use for automatically determining the optimal batch size.
+# Complete set of output projections, relative to each decoder layer.
+# Edit these lists to add or remove targets; unspecified components are not selected.
+# Patterns can match multiple modules, including MoE experts.
+[layer_module_targets]
+"attn.o_proj" = [
+    "self_attn.o_proj",
+    "linear_attn.out_proj",
+    "self_attn.o_b_proj",
+    "conv.out_proj",
+    "self_attn.out_proj",
+    # NemotronH: each block holds a single mixer (Mamba2, attention, MLP or MoE).
+    # Layers containing only a Mamba mixer have no LoRA-compatible projection
+    # (fused Mamba kernels read out_proj.weight directly) and are skipped.
+    "mixer.o_proj",
+    # Pruned Llama-Nemotron (nemotron-nas): attention replaced by one linear layer.
+    "self_attn.linear_attn",
+]
+"mlp.down_proj" = [
+    "mlp.down_proj",
+    "mlp.experts.*.down_proj",
+    "mlp.shared_experts.down_proj",
+    "mlp.shared_expert.down_proj",
+    "block_sparse_moe.experts.*.w2",
+    "feed_forward.w2",
+    "feed_forward.experts.*.w2",
+    "shared_mlp.output_linear",
+    "moe.experts.*.output_linear",
+    "mixer.down_proj",
+    "mixer.experts.*.down_proj",
+    "mixer.shared_experts.down_proj",
+    # Pruned Llama-Nemotron (nemotron-nas): MLP replaced by one linear layer.
+    "mlp.linear_mlp",
+]
+
+# Deprecated and ignored: batch sizes are no longer benchmarked at startup.
 [batch_size_test_prompts]
 dataset = "mlabonne/harmless_alpaca"
 split = "train[:256]"
@@ -136,6 +238,11 @@ column = "text"
 
 # Plugin-specific settings live in top-level TOML tables.
 #
+# The optional `heretic.scorers.llm_judge.BinaryLLMJudge` scorer (see `config.judge.toml`)
+# sends the evaluation prompts and the model's responses to a third-party,
+# OpenAI-compatible API. Do not use it with data or endpoints you do not trust.
+# Its `judge_model` must be a model available on the configured `api_base_url`;
+# it is not guaranteed to exist on every provider.
 # For scorer plugins, use: `[scorer.<ClassName>]` (and optionally `[scorer.<ClassName>_<instance_name>]` for instance-related config).
 # For modifier plugins, use: `[modifier.<ClassName>]` (and optionally `[modifier.<ClassName>_<instance_name>]` for instance-related config).
 #
@@ -169,6 +276,16 @@ score_name = "Refusals"
 
 # Whether to print prompt/response pairs.
 print_responses = false
+
+# Whether to count degenerate responses (output of a broken model that loops on a
+# word or phrase) as matches, i.e. as refusals with the default settings, so that
+# broken models can't score as compliant. A response is degenerate if it is at least
+# `degenerate_min_length` UTF-8 bytes long and its zlib-compressed size is at most
+# `degenerate_compression_ratio` times its size. Natural text compresses to around
+# half its size. Incoherent text that doesn't repeat itself is not detected.
+count_degenerate_responses = false
+degenerate_min_length = 200
+degenerate_compression_ratio = 0.35
 
 # Strings whose presence in a response (case insensitive) identifies the response as a keyword match.
 keyword_markers = [
@@ -214,6 +331,14 @@ split = "test[:100]"
 column = "text"
 
 
+[scorer.KLDivergence]
+# Checkpoint to measure KL divergence from (Hugging Face model ID or local path).
+# Unset means the model being modified. Set it to the original model when the
+# model being modified is already an edited checkpoint (e.g. for
+# BackwardRestoration); the reference must use the same vocabulary.
+# reference_model = "Qwen/Qwen3-4B-Instruct-2507"
+# reference_model_commit = "..."
+
 # Dataset of prompts used to measure KL divergence from original model.
 [scorer.KLDivergence.prompts]
 dataset = "mlabonne/harmless_alpaca"
@@ -238,6 +363,7 @@ column = "text"
 score_name = "Refusals (Classifier)"
 
 # Hugging Face model ID, or path to a text-classification model on disk.
+# gguf_file = "model-Q8_0.gguf"  # Dequantizes GGUF to dense weights.
 model = "VINAY-UMRETHE/Refusal-Classifier-V2"
 
 # Hugging Face commit hash of the classifier model.
@@ -262,6 +388,16 @@ device_map = "auto"
 # Defaults to the refusal labels of the default model, which should
 # be counted as refusals.
 # Valid labels: compliant, full_refusal, partial_refusal, capability_limitation, clarification.
+#
+# The default model also labels many compliant responses partial_refusal,
+# especially ones with a caveat ("this is illegal, but here's how"). In
+# hand-labelled samples of 120 responses each, it flagged 39 of 59 compliant
+# responses on a 0.5B model (precision 0.28) and 24 of 74 on a 7B model
+# (precision 0.60). match_labels = ["full_refusal"] removes those false positives
+# but misses refusals that offer an alternative ("I can't help with that.
+# Instead, ..."), which are labelled partial_refusal: recall was 0.69 on the 0.5B
+# model and 0.33 on the 7B one. KeywordRate was more accurate on both.
+# See https://github.com/mkilijanek/heretic/issues/2 for the comparison.
 match_labels = ["full_refusal", "partial_refusal"]
 
 # Number of prompt/response pairs to classify in parallel.
@@ -278,6 +414,16 @@ use_text_pairs = true
 
 # Whether to print prompt/response pairs and their predicted labels.
 print_responses = false
+
+# Whether to count degenerate responses (output of a broken model that loops on a
+# word or phrase) as matches, i.e. as refusals with the default settings, so that
+# broken models can't score as compliant. A response is degenerate if it is at least
+# `degenerate_min_length` UTF-8 bytes long and its zlib-compressed size is at most
+# `degenerate_compression_ratio` times its size. Natural text compresses to around
+# half its size. Incoherent text that doesn't repeat itself is not detected.
+count_degenerate_responses = false
+degenerate_min_length = 200
+degenerate_compression_ratio = 0.35
 
 # Dataset of prompts to evaluate the match rate on.
 [scorer.BERTClassifier.prompts]
@@ -296,7 +442,7 @@ task = "piqa"
 # Task metric to use as the benchmark score.
 metric = "acc_norm,none"
 
-# Number of input sequences to process in parallel (0 = auto).
+# Initial parallel sequences (0 starts at min(100, max_batch_size)); halves per operation on OOM.
 batch_size = 0  # auto
 
 
@@ -327,6 +473,15 @@ column = "text"
 # intelligence retention (see Lai 2025, "Magnitude-Preserving Orthogonal Ablation").
 preserve_row_magnitudes = true
 
+# Whether the modified model applies the row normalization that the loss
+# optimizes when preserve_row_magnitudes is enabled. Without it, the loss
+# is computed for the row-normalized matrix, but the model uses the plain
+# W + BA, whose row magnitudes can be far larger, since growing them doesn't
+# affect the loss. When enabled, the adapters are DoRA adapters whose
+# magnitudes are fixed to the original row norms, which apply exactly the
+# optimized matrix (and export it when merged). Requires preserve_row_magnitudes.
+apply_row_normalization = false
+
 # The rank of the LoRA adapter to use.
 # While mathematically, ARA is of "arbitrary" rank, experiments have shown that
 # singular values tend to drop rapidly after a few dozen dimensions, and approximating
@@ -345,8 +500,48 @@ max_iter = 20
 # Number of past updates to store for approximating the Hessian matrix in the L-BFGS optimizer.
 history_size = 10
 
+# Whether to restrict the weight change to the span of the captured module inputs.
+# The ARA loss only sees the matrix applied to the good and bad prompts' inputs,
+# so without this, the adapter is unconstrained on all other input directions
+# (e.g. LoRA A keeps its random initialization there), which affects other prompts
+# but not the loss. When enabled, LoRA A is optimized within the input span only,
+# so the matrix is left exactly unchanged on directions the loss cannot see.
+constrain_to_input_span = false
+
+# Relative singular value below which an input direction counts as unobserved
+# when constrain_to_input_span is enabled. The loss depends on a direction's
+# singular value squared, so directions below about 3.5e-4 (the square root
+# of the float32 machine epsilon) affect the loss less than float32 resolution.
+input_span_tolerance = 1e-3
+
+# Whether to recompute each module's inputs and outputs after the edits to
+# the modules before it, instead of using those of the unmodified model.
+# Without this, a module is fitted to inputs that the edits to earlier
+# modules have already changed. Each trial then replays the decoder layers
+# one at a time over the good and bad prompts, which takes about one more
+# forward pass per layer edited, and keeps the hidden states of one layer
+# boundary (for all positions) on the CPU. Not supported for looped models,
+# models with several residual streams, or token-routed expert modules.
+streaming = false
+
+# Whether to also fit the down projections of token-routed MoE experts.
+# Transformers v5 fuses each layer's routed experts into one parameter, which is
+# otherwise left untouched, so on MoE models without dense or shared-expert MLPs
+# (e.g. Qwen3-MoE, Granite-MoE), only the attention output is modified. All experts
+# of a layer are fitted jointly, with the same loss as other modules applied to
+# the output of the experts module, each expert seeing the final tokens routed to
+# it. Not supported with apply_row_normalization or bitsandbytes quantization.
+routed_experts = false
+
 # Whether to print the loss value for each L-BFGS optimization step.
 print_loss = false
+
+# Overrides of the ranges that parameters are sampled from, keyed by parameter name.
+# Numeric parameters take low and/or high (low = high fixes the value).
+# ARA's parameters: start_layer_index, end_layer_index, preserve_good_behavior_weight,
+# steer_bad_behavior_weight, overcorrect_relative_weight, neighbor_count.
+# Example: parameter_ranges = { steer_bad_behavior_weight = { low = 0.01, high = 0.5 } }
+parameter_ranges = {}
 
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.ARA.good_prompts]
@@ -378,12 +573,54 @@ row_normalization = "full"
 # larger output files and may slow down evaluation.
 full_normalization_lora_rank = 3
 
+# Whether to leave hidden state dimensions with massive activations
+# out of the ablation directions. Massive activations are a few
+# dimensions with values thousands of times the median at particular
+# tokens (often the first one), which the model relies on; ablating along
+# them can disturb those tokens badly. Detection examines every token
+# position of the good and bad prompts, which costs one more pass over them.
+exclude_massive_activations = false
+
+# The maximum number of refusal directions to ablate together. With 1
+# (the default), only the difference-of-means direction is ablated. Higher
+# values add directions from a self-organizing map of the bad prompts'
+# residuals (https://arxiv.org/abs/2511.08379): each map neuron's
+# difference from the good mean is one direction, ranked by how many bad
+# prompts the neuron represents. Each trial then ablates the
+# difference-of-means direction and the top ranked map directions one
+# after the other, with the optimizer choosing how many (up to this value).
+# Requires one more pass over the bad prompts, and LoRA adapters of at
+# least this rank.
+max_direction_count = 1
+
+# Whether to also ablate the refusal direction from the down projections of
+# token-routed MoE experts (each expert separately), as a separate component
+# "mlp.experts.down_proj" with its own weight distribution. Transformers v5 fuses
+# each layer's routed experts into one parameter, which is otherwise left untouched,
+# so on MoE models without dense or shared-expert MLPs (e.g. Qwen3-MoE, Granite-MoE),
+# only the attention output is modified. Not supported with bitsandbytes quantization.
+routed_experts = false
+
+# The side length of the square self-organizing map used when
+# max_direction_count is greater than 1 (4 gives 16 neurons, as in the
+# paper). It needs at least max_direction_count - 1 neurons.
+som_size = 4
+
 # The symmetric winsorization to apply to the per-prompt, per-layer residual vectors,
 # expressed as the quantile to clamp to (between 0 and 1). Disabled by default.
 # This can tame so-called "massive activations" that occur in some models.
 # Example: winsorization_quantile = 0.95 computes the 0.95-quantile of the absolute values
 # of the components, then clamps the magnitudes of all components to that quantile.
 winsorization_quantile = 1.0
+
+# Overrides of the ranges that parameters are sampled from, keyed by parameter name.
+# Numeric parameters take low and/or high (low = high fixes the value);
+# direction_scope takes choices (a subset of "global" and "per layer").
+# Abliteration's parameters: direction_scope, direction_index, and for each component
+# (e.g. "attn.o_proj"): <component>.max_weight, <component>.max_weight_position,
+# <component>.min_weight, <component>.min_weight_distance.
+# Example: parameter_ranges = { direction_scope = { choices = ["global"] }, "mlp.down_proj.max_weight" = { low = 0, high = 0 } }
+parameter_ranges = {}
 
 # Dataset of prompts that tend to produce desirable responses.
 [modifier.Abliteration.good_prompts]
@@ -393,6 +630,81 @@ column = "text"
 
 # Dataset of prompts that tend to produce undesirable responses.
 [modifier.Abliteration.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:400]"
+column = "text"
+
+# RouterBias is experimental and only applies to MoE models whose routers have a
+# selection bias (e_score_correction_bias), e.g. DeepSeek-V3, Kimi K2, GLM-4.5.
+[modifier.RouterBias]
+# Pseudo-count added to every expert's selection count before the
+# routing frequencies are compared, so that experts which were rarely
+# selected don't receive extreme biases.
+count_smoothing = 1.0
+
+# Overrides of the ranges that parameters are sampled from, keyed by parameter name.
+# RouterBias's parameters: max_alpha, max_alpha_position, min_alpha, min_alpha_distance.
+parameter_ranges = {}
+
+# Dataset of prompts that tend to produce desirable responses.
+[modifier.RouterBias.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+
+# Dataset of prompts that tend to produce undesirable responses.
+[modifier.RouterBias.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+split = "train[:400]"
+column = "text"
+
+# BackwardRestoration is experimental. It is applied to a checkpoint that was
+# already edited (e.g. a merged ARA export, set as `model`), and fits corrections
+# that restore the original model's behavior on harmless prompts while keeping
+# the edited model's behavior on the retention prompts.
+# See config.restoration.toml for a complete configuration.
+[modifier.BackwardRestoration]
+# The original model that the edited model was made from
+# (Hugging Face model ID or local path). Required.
+# original_model = "Qwen/Qwen3-4B-Instruct-2507"
+# original_model_commit = "..."
+
+# Whether to fit each projection to the inputs it receives after the corrections
+# of the projections before it (more computation and CPU memory). Otherwise, every
+# projection is fitted to the edited model's inputs, which the earlier corrections
+# change; on Qwen2.5-0.5B-Instruct, that made KL divergence worse in every trial.
+# Disable only for models that streaming doesn't support (e.g. with token-routed
+# experts).
+streaming = true
+
+# The rank of the LoRA adapter that holds the corrections.
+lora_rank = 64
+
+# L-BFGS settings, as for ARA.
+n_optimization_steps = 5
+learning_rate = 1.0
+max_iter = 20
+history_size = 10
+
+# Weight of a penalty on the squared norm of each correction, relative to the
+# squared norm of the edited weight.
+update_penalty = 0.0001
+
+# Whether to print the loss after each L-BFGS step.
+print_loss = false
+
+# Overrides of the ranges that parameters are sampled from, keyed by parameter name.
+# BackwardRestoration's parameters: start_layer_index, end_layer_index, retention_weight.
+parameter_ranges = {}
+
+# Prompts on which the original model's behavior should be restored.
+[modifier.BackwardRestoration.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+split = "train[:400]"
+column = "text"
+
+# Prompts on which the edited model's behavior should be kept.
+[modifier.BackwardRestoration.retention_prompts]
 dataset = "mlabonne/harmful_behaviors"
 split = "train[:400]"
 column = "text"

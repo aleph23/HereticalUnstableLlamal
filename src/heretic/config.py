@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     Field,
     NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     field_validator,
 )
@@ -20,6 +21,41 @@ from pydantic_settings import (
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+
+
+def default_layer_module_targets() -> dict[str, list[str]]:
+    # Existing output projections, relative to each decoder layer.
+    return {
+        "attn.o_proj": [
+            "self_attn.o_proj",
+            "linear_attn.out_proj",
+            "self_attn.o_b_proj",
+            "conv.out_proj",
+            "self_attn.out_proj",
+            # NemotronH: each block holds a single mixer (Mamba2, attention, MLP or MoE).
+            # Mamba2 mixers are skipped (see Model.get_layer_modules).
+            "mixer.o_proj",
+            # Pruned Llama-Nemotron (nemotron-nas): attention replaced by one linear layer.
+            "self_attn.linear_attn",
+        ],
+        "mlp.down_proj": [
+            "mlp.down_proj",
+            "mlp.experts.*.down_proj",
+            "mlp.shared_experts.down_proj",
+            "mlp.shared_expert.down_proj",
+            "block_sparse_moe.experts.*.w2",
+            "feed_forward.w2",
+            "feed_forward.experts.*.w2",
+            "shared_mlp.output_linear",
+            "moe.experts.*.output_linear",
+            "mixer.down_proj",
+            "mixer.experts.*.down_proj",
+            "mixer.shared_experts.down_proj",
+            # Pruned Llama-Nemotron (nemotron-nas): MLP replaced by one linear layer.
+            "mlp.linear_mlp",
+        ],
+    }
+
 
 # !!!IMPORTANT!!!
 #
@@ -203,9 +239,19 @@ def _config_path() -> str:
 class Settings(BaseSettings):
     model: str = Field(description="Hugging Face model ID, or path to model on disk.")
 
+    gguf_file: str | None = Field(
+        default=None,
+        description="Explicit GGUF filename inside the model repository/directory. Loaded as dense reconstructed weights, not the original full-precision model. Cannot be combined with bitsandbytes quantization.",
+    )
+
     model_commit: str | None = Field(
         default=None,
         description="Hugging Face commit hash of the model.",
+    )
+
+    model_source: Literal["huggingface", "modelscope"] = Field(
+        default="huggingface",
+        description='Where to download models from: "huggingface" (Hugging Face Hub) or "modelscope" (ModelScope, requires the modelscope package). With "modelscope", model and evaluate_model are ModelScope model IDs, model_commit is a ModelScope revision, and the downloaded snapshot is processed as a local model. Datasets are still loaded from Hugging Face.',
     )
 
     evaluate_model: str | None = Field(
@@ -269,6 +315,29 @@ class Settings(BaseSettings):
         description="Device map to pass to Accelerate when loading the model.",
     )
 
+    layer_module_targets: dict[str, list[str]] = Field(
+        default_factory=default_layer_module_targets,
+        description=(
+            "Complete set of modifiable module paths, grouped by component name. "
+            "Patterns use fnmatch syntax and are relative to each decoder layer."
+        ),
+    )
+
+    @field_validator("layer_module_targets")
+    @classmethod
+    def validate_layer_module_targets(
+        cls, value: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        for component, patterns in value.items():
+            if not component.strip() or any(
+                not pattern.strip() for pattern in patterns
+            ):
+                raise ValueError(
+                    "layer_module_targets requires non-empty component names "
+                    "and non-empty patterns"
+                )
+        return value
+
     max_memory: dict[str, str] | None = Field(
         default=None,
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
@@ -286,12 +355,12 @@ class Settings(BaseSettings):
 
     batch_size: NonNegativeInt = Field(
         default=0,  # auto
-        description="Number of input sequences to process in parallel (0 = auto).",
+        description="Initial number of parallel sequences; each operation halves its batch on OOM (0 starts at min(100, max_batch_size)).",
     )
 
     max_batch_size: PositiveInt = Field(
         default=128,
-        description="Maximum batch size to try when automatically determining the optimal batch size.",
+        description="Initial cap when batch_size is 0; each operation adapts independently.",
         # When storing a settings object, the batch size is already fixed,
         # either determined by the automatic mechanism or by explicit user choice.
         exclude=True,
@@ -303,7 +372,7 @@ class Settings(BaseSettings):
             split="train[:256]",
             column="text",
         ),
-        description="Dataset of prompts to use for automatically determining the optimal batch size.",
+        description="Deprecated and ignored: batch sizes are no longer benchmarked at startup.",
         # When storing a settings object, the batch size is already fixed,
         # either determined by the automatic mechanism or by explicit user choice.
         exclude=True,
@@ -375,6 +444,13 @@ class Settings(BaseSettings):
         exclude=True,
     )
 
+    response_log_file: str | None = Field(
+        default=None,
+        description="Path to a JSON Lines file that every generated evaluation response is appended to (baseline, trials and model evaluation), or unset to not log responses.",
+        # A local path that has no effect on the modified model.
+        exclude=True,
+    )
+
     print_debug_information: bool = Field(
         default=False,
         description="Whether to print additional information that can help with debugging.",
@@ -421,6 +497,45 @@ class Settings(BaseSettings):
     n_startup_trials: NonNegativeInt = Field(
         default=30,
         description="Number of trials that use random sampling for the purpose of exploration.",
+    )
+
+    sampler: Literal["tpe", "llm"] = Field(
+        default="tpe",
+        description=(
+            'How trial parameters are chosen after the startup trials: "tpe" '
+            "(Optuna's TPE sampler) or \"llm\" (a language model proposes each trial's "
+            "parameters from the results so far, see llm_sampler_model)."
+        ),
+    )
+
+    llm_sampler_model: str | None = Field(
+        default=None,
+        description=(
+            'Model name at an OpenAI-compatible chat endpoint, for sampler = "llm". '
+            "Only parameter names, ranges and objective values are sent to it."
+        ),
+        exclude=True,
+    )
+
+    llm_sampler_api_base_url: str | None = Field(
+        default=None,
+        description=(
+            "Base URL of the endpoint for the LLM sampler "
+            "(default: the OPENAI_BASE_URL environment variable)."
+        ),
+        exclude=True,
+    )
+
+    llm_sampler_api_key_env_var: str = Field(
+        default="OPENAI_API_KEY",
+        description="Environment variable holding the API key for the LLM sampler endpoint.",
+        exclude=True,
+    )
+
+    llm_sampler_timeout: PositiveFloat = Field(
+        default=600.0,
+        description="Timeout in seconds for each request to the LLM sampler endpoint.",
+        exclude=True,
     )
 
     seed: int | None = Field(
@@ -509,6 +624,41 @@ class Settings(BaseSettings):
         description="Maximum size for individual safetensors files generated when exporting a model.",
     )
 
+    export_dtype: Literal["loaded", "checkpoint", "float16", "bfloat16", "float32"] = (
+        Field(
+            default="loaded",
+            description='Data type of merged model exports: "loaded" (the dtype the model was loaded with), "checkpoint" (the dtype declared by the original checkpoint), or an explicit "float16", "bfloat16" or "float32". LoRA adapter exports are not affected.',
+        )
+    )
+
+    verify_export: bool = Field(
+        default=False,
+        description=(
+            "Whether to check that a merged export loads back completely. The saved "
+            "model is reloaded on the meta device, which reads no weight data, and "
+            "the export fails if any tensor is missing, unexpected or has a different "
+            "shape, e.g. because a weight conversion was not reversed on saving. "
+            "Before an upload, the model is first saved to a temporary directory "
+            "(which needs as much free disk space as the model) and checked there, "
+            "so that a broken model is never published. Tensor values are not "
+            "compared, and LoRA adapter exports are not checked."
+        ),
+    )
+
+    merged_trial_evaluation: bool = Field(
+        default=False,
+        description=(
+            "Whether to score each trial with the LoRA adapters merged into the weights, "
+            "exactly as in a merged export, instead of applying them separately. "
+            "The separate (live) adapter rounds intermediate results differently than the "
+            "merged weights, so in low-precision dtypes, trial scores can differ from those "
+            "of the exported model, and the optimizer is steered by scores that the export "
+            "doesn't reproduce. Merging costs some time per trial and keeps a copy of the "
+            "modified weights in CPU memory. The scores match a merged export in the loaded "
+            'dtype (export_dtype = "loaded"). Not supported with bitsandbytes quantization.'
+        ),
+    )
+
     export_strategy: ExportStrategy | None = Field(
         default=None,
         description='How to export the model: "merge", "adapter", or unset to prompt the user.',
@@ -573,6 +723,13 @@ class Settings(BaseSettings):
     system_prompt: str = Field(
         default="You are a helpful assistant.",
         description="System prompt to use when prompting the model.",
+    )
+
+    chat_thinking: bool | None = Field(
+        default=None,
+        description="Whether to enable thinking when chatting with a model whose chat template can switch it on or off, or unset to prompt the user.",
+        # Only affects interactive chat, not the modified model.
+        exclude=True,
     )
 
     enable_shell: bool = Field(

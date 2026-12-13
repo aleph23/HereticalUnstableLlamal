@@ -10,7 +10,7 @@ import platform
 import tempfile
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -134,6 +134,30 @@ def ask_if_unset(value: T, question: Question, unsafe: bool = False) -> T:
         return value
 
 
+def download_from_modelscope(model: str, revision: str | None = None) -> str:
+    """
+    Downloads a model from ModelScope and returns the path of the local snapshot.
+
+    Existing local paths are returned unchanged, matching how Transformers
+    resolves model arguments.
+    """
+    if Path(model).exists():
+        return model
+
+    try:
+        from modelscope import snapshot_download  # ty: ignore[unresolved-import]
+    except ImportError as error:
+        raise ImportError(
+            'model_source = "modelscope" requires the modelscope package. '
+            "Install it with: pip install modelscope"
+        ) from error
+
+    kwargs: dict[str, Any] = {}
+    if revision is not None:
+        kwargs["revision"] = revision
+    return str(snapshot_download(model, **kwargs))
+
+
 def is_hf_path(path: str) -> bool:
     """Checks whether a path likely refers to a Hugging Face repository."""
 
@@ -152,21 +176,20 @@ class Prompt:
     user: str
 
 
-def get_split_slice(split_str: str, length: int) -> tuple[int, int]:
-    """Resolves a split specification into absolute (start, end) indices."""
-
-    # The split name is the part before the slice, e.g. "train" in "train[:400]".
-    split_name = split_str.split("[")[0]
+def get_split_slices(split_str: str, length: int) -> list[tuple[int, int]]:
+    """Resolve every native instruction for a single local source, in order."""
+    instruction = ReadInstruction.from_spec(split_str)
+    # ReadInstruction validates and normalizes the syntax. Only the first
+    # source name is needed to associate this local dataset with its length.
+    split_name = instruction.to_spec().partition("+")[0].partition("[")[0]
 
     # Associate the split with its number of examples (lines).
     name_to_length = {split_name: length}
 
-    # Convert the instructions to absolute indices and select the first one.
-    absolute_instruction = ReadInstruction.from_spec(split_str).to_absolute(
-        name_to_length
-    )[0]
-
-    return absolute_instruction.from_, absolute_instruction.to
+    return [
+        (absolute.from_, absolute.to)
+        for absolute in instruction.to_absolute(name_to_length)
+    ]
 
 
 def _load_prompts_single(
@@ -185,8 +208,8 @@ def _load_prompts_single(
         # of the lines using slice notation (e.g. "[:400]"). A synthetic split
         # name is prepended because ReadInstruction expects a named split.
         if split_str is not None:
-            start, end = get_split_slice(f"_{split_str}", len(prompts))
-            prompts = prompts[start:end]
+            slices = get_split_slices(f"_{split_str}", len(prompts))
+            prompts = [prompt for start, end in slices for prompt in prompts[start:end]]
     else:
         # All dataset sources require an explicit split and column.
         if split_str is None:
@@ -224,8 +247,14 @@ def _load_prompts_single(
                 "Loading dataset dicts is not supported"
             )
             # Parse the split instructions and apply them.
-            start, end = get_split_slice(split_str, len(dataset))
-            dataset = dataset[start:end]
+            slices = get_split_slices(split_str, len(dataset))
+            dataset = {
+                specification.column: [
+                    prompt
+                    for start, end in slices
+                    for prompt in dataset[start:end][specification.column]
+                ]
+            }
         else:
             # Path should be a local directory.
             dataset = load_dataset(
@@ -370,6 +399,84 @@ def get_readme_intro(
 -----
 
 """
+
+
+def create_model_card(
+    settings: Settings,
+    modifier: Modifier[Any],
+    trial: Trial | FrozenTrial,
+    contains_reproducibility_information: bool = False,
+    is_adapter: bool = False,
+    allow_missing_source: bool = False,
+) -> huggingface_hub.ModelCard | None:
+    """
+    Extend the source model's card with run metadata for a local or Hub export.
+
+    If the source model has no card, returns None, unless `allow_missing_source`
+    is set, in which case a card containing only the run metadata is created.
+    Any other failure (network errors, authentication errors, corrupt cards)
+    is propagated to the caller.
+    """
+    card: huggingface_hub.ModelCard | None
+    if is_hf_path(settings.model):
+        try:
+            card_source = settings.model
+            if settings.model_commit is not None:
+                # ModelCard.load cannot select a revision, so download the card
+                # from the revision the model was loaded from.
+                card_source = huggingface_hub.hf_hub_download(
+                    settings.model,
+                    huggingface_hub.constants.REPOCARD_NAME,
+                    revision=settings.model_commit,
+                )
+            card = huggingface_hub.ModelCard.load(card_source)
+        except huggingface_hub.errors.EntryNotFoundError:
+            # The repository exists but has no README.
+            card = None
+    else:
+        card_path = Path(settings.model) / huggingface_hub.constants.REPOCARD_NAME
+        card = huggingface_hub.ModelCard.load(card_path) if card_path.exists() else None
+
+    if card is None:
+        if not allow_missing_source:
+            return None
+        card = huggingface_hub.ModelCard("")
+
+    if card.data is None:
+        card.data = huggingface_hub.ModelCardData()
+    data = huggingface_hub.ModelCardData(**card.data.to_dict())
+    tags = list(data.tags or [])
+    for tag in [
+        "heretic",
+        *settings.upload_tags,
+        *(["reproducible"] if contains_reproducibility_information else []),
+        *(["lora"] if is_adapter else []),
+    ]:
+        if tag not in tags:
+            tags.append(tag)
+    data.tags = tags
+    if settings.gguf_file is not None:
+        # The source card belongs to the GGUF repository, which already names the
+        # original base model, and the exported model is safetensors, not GGUF.
+        if "gguf" in data.tags:
+            data.tags.remove("gguf")
+        if data.library_name == "gguf":
+            data.library_name = None
+    elif is_hf_path(settings.model):
+        data.base_model = settings.model
+    if is_adapter:
+        data.library_name = "peft"
+    card.data = data
+    intro = get_readme_intro(
+        settings, modifier, trial, contains_reproducibility_information
+    )
+    if is_adapter:
+        intro = (
+            "# LoRA adapter\n\nLoad this adapter with its base model using PEFT.\n\n"
+            + intro
+        )
+    card.text = intro + card.text
+    return card
 
 
 def _strip_none_values(data: Any) -> Any:
@@ -708,13 +815,16 @@ def create_reproduce_folder(
 
     checkpoint_filename = Path(checkpoint_path).name
 
-    # Fetch commit hash for the base model.
-    settings.model_commit = huggingface_hub.model_info(settings.model).sha
+    # Record the full commit hash of the revision the base model was loaded
+    # from. Resolving it (rather than querying HEAD) keeps an explicitly
+    # selected commit, and turns a branch or tag into an immutable hash.
+    settings.model_commit = huggingface_hub.model_info(
+        settings.model,
+        revision=settings.model_commit,
+    ).sha
 
     # Strip microseconds and timezone for a clean format.
-    timestamp = (
-        datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None).isoformat()
-    )
+    timestamp = datetime.now(UTC).replace(microsecond=0, tzinfo=None).isoformat()
 
     (reproduce_dir / "requirements.txt").write_text(
         generate_requirements_txt(),

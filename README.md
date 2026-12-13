@@ -32,6 +32,9 @@ All in an afternoon, on your gaming PC.
 which can reduce the amount of VRAM required to process a model to the same amount
 that is used to run a typical quantized version of it, at a slight accuracy cost.
 Set the `quantization` option to `bnb_4bit` to enable this.
+Checkpoints that are already quantized with bitsandbytes can be modified as well;
+they are exported with dense weights, because requantizing would round away much
+of the change.
 
 Heretic is a unique tool that lets you do what only corporations with access
 to massive computing power usually do: *Modify,* rather than merely run,
@@ -47,6 +50,8 @@ Heretic can, depending on the configuration:
 * Reduce sycophancy ([`config.nosyco.toml`](/config.nosyco.toml))
 * Alter emotional alignment ([`config.emotions.toml`](/config.emotions.toml))
 * Shorten response length ([`config.terse.toml`](/config.terse.toml))
+* Remove refusals but keep the ones a system prompt asks for ([`config.urr.toml`](/config.urr.toml))
+* Repair collateral damage of an earlier modification ([`config.restoration.toml`](/config.restoration.toml), experimental)
 
 and many, many other things.
 
@@ -76,7 +81,7 @@ produced with competing abliteration tools.[^2][^3]
 
 ## Usage
 
-Prepare a Python 3.10+ environment with PyTorch 2.6+ installed as appropriate
+Prepare a Python 3.11+ environment with PyTorch 2.6+ installed as appropriate
 for your hardware. Then run:
 
 ```sh
@@ -91,6 +96,8 @@ above, or write your own. See [`config.default.toml`](/config.default.toml)
 for available configuration options. Heretic loads the configuration from
 `config.toml` in the working directory by default, or from the file path in the
 `HERETIC_CONFIG_FILE` environment variable.
+The [configuration guide](/docs/configuration.md) explains how to write your
+own configuration file, use local datasets, and choose which dataset goes where.
 
 > [!IMPORTANT]
 >
@@ -98,8 +105,9 @@ for available configuration options. Heretic loads the configuration from
 > See the [migration guide](/docs/migration_v1_to_v2.md) for what you need to change
 > in order to make your old configurations work.
 
-At the start of a program run, Heretic benchmarks the system to determine
-the optimal batch size to make the most of the available hardware.
+Heretic adapts batch sizes separately for responses, residuals, module inputs/outputs,
+and logits. Each operation halves its batch size after an out-of-memory error
+and retries the failed batch without repeating completed batches. Automatic reduction changes floating-point grouping, so runs that reduce a batch are not offered reproducibility metadata. Reproduction mode fails on OOM rather than silently changing the requested grouping.
 On an RTX 3090, with the default configuration, processing
 [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
 takes about 30-40 minutes.
@@ -151,7 +159,7 @@ Heretic combines a pluggable modifier (interface in
 powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
 when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
 
-Heretic ships with two modifiers:
+Heretic ships with three modifiers:
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
@@ -162,6 +170,13 @@ Heretic ships with two modifiers:
   suppression. Heretic's implementation uses a flexible ablation weight kernel over
   the layers, and supports both projected abliteration[^6] and norm preservation (MPOA)[^7].
   The complete code is in [`abliteration.py`](/src/heretic/modifiers/abliteration.py).
+
+* **Router bias** (experimental, opt-in): For MoE models whose routers have a
+  selection bias (`e_score_correction_bias`: DeepSeek-V3, Kimi K2, GLM-4.5 and
+  others), shifts routing away from the experts that are selected more often on
+  bad prompts than on good ones. No weights are changed. Enable it with
+  `modifiers = [{ plugin = "heretic.modifiers.router_bias.RouterBias" }]`.
+  The code is in [`router_bias.py`](/src/heretic/modifiers/router_bias.py).
 
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*

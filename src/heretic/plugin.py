@@ -25,7 +25,8 @@ from torch import Tensor
 from .config import DatasetSpecification, SingleDatasetSpecification
 from .config import Settings as HereticSettings
 from .model import Model
-from .utils import Prompt, deep_merge_dicts, load_prompts
+from .response_log import ResponseLog
+from .utils import Prompt, deep_merge_dicts, load_prompts, print
 
 T = TypeVar("T")
 
@@ -50,6 +51,85 @@ def get_plugin_namespace(
             f"Plugin namespace [{namespace}] must be a table/object, got {type(cur).__name__}"
         )
     return cur
+
+
+# Top-level configuration tables that hold plugin settings.
+PLUGIN_TABLE_NAMESPACES = ("scorer", "modifier")
+
+
+def _unknown_keys_in_value(annotation: Any, value: Any, path: str) -> list[str]:
+    origin = get_origin(annotation)
+
+    if origin is Annotated:
+        return _unknown_keys_in_value(get_args(annotation)[0], value, path)
+
+    if origin in (Union, types.UnionType):
+        # Each arm only matches values of its own shape (e.g. a table or a list
+        # of tables), so the results of the arms don't overlap.
+        return [
+            key
+            for arm in get_args(annotation)
+            for key in _unknown_keys_in_value(arm, value, path)
+        ]
+
+    if origin is list and isinstance(value, list) and get_args(annotation):
+        return [
+            key
+            for index, item in enumerate(value)
+            for key in _unknown_keys_in_value(
+                get_args(annotation)[0], item, f"{path}[{index}]"
+            )
+        ]
+
+    if origin is dict and isinstance(value, dict) and len(get_args(annotation)) == 2:
+        return [
+            key
+            for name, item in value.items()
+            for key in _unknown_keys_in_value(
+                get_args(annotation)[1], item, f"{path}.{name}"
+            )
+        ]
+
+    if (
+        inspect.isclass(annotation)
+        and issubclass(annotation, BaseModel)
+        and isinstance(value, dict)
+    ):
+        return unknown_setting_keys(annotation, value, f"{path}.")
+
+    return []
+
+
+def unknown_setting_keys(
+    model: type[BaseModel],
+    raw: dict[str, Any],
+    prefix: str = "",
+) -> list[str]:
+    """
+    The keys of the raw settings table (including nested tables, such as
+    dataset specifications) that the settings model doesn't define and would
+    therefore silently ignore, as dotted paths.
+    """
+    unknown = []
+    for key, value in raw.items():
+        field = model.model_fields.get(key)
+        if field is None:
+            unknown.append(f"{prefix}{key}")
+        else:
+            unknown.extend(
+                _unknown_keys_in_value(field.annotation, value, f"{prefix}{key}")
+            )
+    return unknown
+
+
+def warn_unknown_setting_keys(location: str, keys: list[str]) -> None:
+    """Warns about settings that would otherwise be silently ignored."""
+    if keys:
+        print(
+            f"[yellow]Ignoring unknown settings in {location}: "
+            f"{', '.join(keys)}. Check for typos and for keys placed below "
+            "the wrong table header.[/]"
+        )
 
 
 def is_builtin_plugin(name: str) -> bool:
@@ -162,10 +242,20 @@ class Context:
     Acts as a quasi-API for plugins to access Heretic functionality.
     """
 
-    def __init__(self, settings: HereticSettings, model: Model) -> None:
+    def __init__(
+        self,
+        settings: HereticSettings,
+        model: Model,
+        response_log: ResponseLog | None = None,
+        phase: str = "trial",
+        trial: int | None = None,
+    ) -> None:
         self._model = model
         self._settings = settings
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}
+        self._response_log = response_log
+        self._phase = phase
+        self._trial = trial
 
     def _cache_key(self, prompts: list[Prompt]) -> tuple[tuple[str, str], ...]:
         return tuple((p.system, p.user) for p in prompts)
@@ -174,9 +264,18 @@ class Context:
         """Get model responses (cached within this context)."""
         key = self._cache_key(prompts)
         if key not in self._responses_cache:
-            self._responses_cache[key] = self._model.get_responses_batched(
+            responses = self._model.get_responses_batched(
                 prompts, skip_special_tokens=True
             )
+            self._responses_cache[key] = responses
+            if self._response_log is not None:
+                self._response_log.write(
+                    phase=self._phase,
+                    trial=self._trial,
+                    model=self._settings.model,
+                    prompts=prompts,
+                    responses=responses,
+                )
         return self._responses_cache[key]
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
@@ -335,6 +434,10 @@ class Plugin:
 
         for namespace in namespaces:
             raw_table = get_plugin_namespace(model_extra, namespace)
+            warn_unknown_setting_keys(
+                f"[bold]\\[{namespace}][/]",
+                unknown_setting_keys(settings_model, raw_table),
+            )
             filtered = {k: v for k, v in raw_table.items() if k in allowed_keys}
             merged_settings = deep_merge_dicts(merged_settings, filtered)
 

@@ -49,9 +49,9 @@ patch_tqdm()
 
 import json
 import logging
-import math
 import random
 import re
+import tempfile
 import time
 import warnings
 from importlib.metadata import version
@@ -68,11 +68,11 @@ import questionary
 import rich.traceback
 import torch
 import transformers
-from huggingface_hub import HfApi, ModelCard, ModelCardData
+from huggingface_hub import HfApi
 from lm_eval.models.huggingface import HFLM
 from optuna import Trial, TrialPruned
 from optuna.exceptions import ExperimentalWarning
-from optuna.samplers import TPESampler
+from optuna.samplers import BaseSampler, TPESampler
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
 from optuna.trial import FrozenTrial, TrialState, create_trial
@@ -88,9 +88,21 @@ from .config import (
     QuantizationMethod,
 )
 from .evaluator import Evaluator
-from .model import Model, get_model_class
+from .hub_session import HubSession
+from .llm_sampler import create_llm_sampler
+from .model import (
+    ExportVerificationError,
+    Model,
+    chat_template_thinking_switch,
+    get_model_class,
+)
 from .modifier import load_and_init_modifiers
-from .plugin import Context, is_builtin_plugin
+from .plugin import (
+    PLUGIN_TABLE_NAMESPACES,
+    Context,
+    is_builtin_plugin,
+    warn_unknown_setting_keys,
+)
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -99,11 +111,12 @@ from .reproduce import (
 from .system import empty_cache, get_accelerator_info
 from .utils import (
     ask_if_unset,
+    create_model_card,
+    download_from_modelscope,
     format_dataset_specification,
     format_duration,
     format_exception,
     get_file_sha256,
-    get_readme_intro,
     is_dataset_specification_reproducible,
     is_hf_path,
     load_prompts,
@@ -111,6 +124,21 @@ from .utils import (
     print_memory_usage,
     upload_reproduce_folder,
 )
+
+
+def default_upload_name(settings: Settings, model_id: str | None = None) -> str:
+    """
+    Default repository name (without owner) for uploading the result.
+
+    model_id overrides settings.model, e.g. with the ModelScope ID of a model
+    whose local snapshot directory has a mangled name.
+    """
+    name = Path(model_id or settings.model).name
+    if settings.gguf_file is not None:
+        # "Model-GGUF" is the name of the quantization repository,
+        # but the upload is a safetensors checkpoint.
+        name = re.sub(r"[-_.]?gguf$", "", name, flags=re.IGNORECASE) or name
+    return f"{name}-heretic"
 
 
 def obtain_export_strategy(
@@ -125,6 +153,7 @@ def obtain_export_strategy(
 
     if (
         settings.quantization == QuantizationMethod.BNB_4BIT
+        and model.gguf_file is None
         and settings.export_strategy is None
     ):
         print()
@@ -144,7 +173,9 @@ def obtain_export_strategy(
             # These are expected and harmless since we're only inspecting model structure, not running inference.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                meta_model = get_model_class(settings.model).from_pretrained(
+                meta_model = get_model_class(
+                    settings.model, **model.revision_kwargs
+                ).from_pretrained(
                     settings.model,
                     device_map="meta",
                     torch_dtype=torch.bfloat16,
@@ -192,6 +223,29 @@ def obtain_export_strategy(
             style=Style([("highlighted", "reverse")]),
         ),
     )
+
+
+def get_cot_prefix_extension(responses: list[str]) -> str | None:
+    """
+    Determine the extension for a closed Chain-of-Thought response prefix,
+    based on responses generated with the closed prefix prepended.
+
+    Returns the common prefix of the responses if it consists entirely of
+    whitespace (the case this check exists for: a prefix missing a trailing
+    newline or similar), and None otherwise.
+
+    Models that generate their own Chain-of-Thought (e.g. Qwen3) start their
+    reasoning near-identically for every prompt, so the common prefix of the
+    responses is then the beginning of the reasoning text. Appending it would
+    put reasoning back into the response prefix and keep the model in CoT
+    mode while writing what Heretic treats as the final answer.
+    """
+    additional_prefix = commonprefix(responses).rstrip(" ")
+
+    if additional_prefix.strip():
+        return None
+
+    return additional_prefix
 
 
 def run():
@@ -244,6 +298,17 @@ def run():
         )
         return
 
+    # Extra keys are allowed so that plugin tables can live in the same file,
+    # but anything else outside of them would be silently ignored.
+    warn_unknown_setting_keys(
+        "the configuration",
+        sorted(
+            key
+            for key in (settings.model_extra or {})
+            if key not in PLUGIN_TABLE_NAMESPACES
+        ),
+    )
+
     if settings.collect_reproducibles is not None:
         collect_reproducibles(settings.collect_reproducibles)
         return
@@ -272,11 +337,6 @@ def run():
         settings = Settings.model_validate_init_only(
             reproduction_information["settings"], settings
         )
-
-    if settings.seed is None:
-        settings.seed = random.randint(0, 2**32 - 1)
-
-    transformers.set_seed(settings.seed)
 
     print(get_accelerator_info())
 
@@ -412,72 +472,50 @@ def run():
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
 
+    # The model ID as given, before it is resolved to a local snapshot.
+    source_model_id = settings.model
+
+    if settings.model_source == "modelscope":
+        print()
+        print(f"Downloading model [bold]{settings.model}[/] from ModelScope...")
+        settings.model = download_from_modelscope(settings.model, settings.model_commit)
+        # The revision has been applied; the snapshot is a local directory now.
+        settings.model_commit = None
+        print(f"* Using local snapshot [bold]{settings.model}[/]")
+        if settings.evaluate_model is not None:
+            print(
+                f"Downloading model [bold]{settings.evaluate_model}[/] from ModelScope..."
+            )
+            settings.evaluate_model = download_from_modelscope(settings.evaluate_model)
+
+    # Seed only now: continuing a checkpointed study restores its settings,
+    # including the seed, after the launch settings were parsed.
+    if settings.seed is None:
+        settings.seed = random.randint(0, 2**32 - 1)
+
+    transformers.set_seed(settings.seed)
+
+    hub_session = HubSession()
     model = Model(settings)
+
+    if settings.merged_trial_evaluation and settings.export_dtype != "loaded":
+        print(
+            "[yellow]Trials are scored with merged weights in the loaded dtype, "
+            f'but merged exports use export_dtype = "{settings.export_dtype}". '
+            "If that is a different dtype, the exported model's scores can still "
+            "differ from the trial scores.[/]"
+        )
     print()
     print_memory_usage()
 
     if settings.batch_size == 0:
+        # Automatic batch size benchmarking has been replaced by adaptive batching.
+        settings.batch_size = min(100, settings.max_batch_size)
         print()
         print(
-            f"Loading batch size test prompts from [bold]{format_dataset_specification(settings.batch_size_test_prompts)}[/]..."
+            f"* [bold]batch_size = 0[/] no longer benchmarks the system. Starting with a batch size of "
+            f"[bold]{settings.batch_size}[/], which is halved automatically after out-of-memory errors."
         )
-        batch_size_test_prompts = load_prompts(
-            settings,
-            settings.batch_size_test_prompts,
-        )
-        print(f"* [bold]{len(batch_size_test_prompts)}[/] prompts loaded")
-
-        print()
-        print("Determining optimal batch size...")
-
-        batch_size = 1
-        best_batch_size = -1
-        best_performance = -1
-
-        while batch_size <= settings.max_batch_size:
-            print(f"* Trying batch size [bold]{batch_size}[/]... ", end="")
-
-            prompts = batch_size_test_prompts * math.ceil(
-                batch_size / len(batch_size_test_prompts)
-            )
-            prompts = prompts[:batch_size]
-
-            try:
-                # Warmup run to build the computation graph so that part isn't benchmarked.
-                model.get_responses(prompts)
-
-                start_time = time.perf_counter()
-                responses = model.get_responses(prompts)
-                end_time = time.perf_counter()
-            except Exception as error:
-                if batch_size == 1:
-                    # Even a batch size of 1 already fails.
-                    # We cannot recover from this.
-                    raise
-
-                formatted = format_exception(error)
-                if "\n" in formatted:
-                    print(f"[red]Failed:\n{formatted}[/]")
-                else:
-                    print(f"[red]Failed ({formatted})[/]")
-
-                break
-
-            response_lengths = [
-                len(model.tokenizer.encode(response)) for response in responses
-            ]
-            performance = sum(response_lengths) / (end_time - start_time)
-
-            print(f"[green]Ok[/] ([bold]{performance:.0f}[/] tokens/s)")
-
-            if performance > best_performance:
-                best_batch_size = batch_size
-                best_performance = performance
-
-            batch_size *= 2
-
-        settings.batch_size = best_batch_size
-        print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
 
     if settings.response_prefix is None:
         print()
@@ -624,12 +662,21 @@ def run():
             # is actually complete (e.g. not missing a trailing newline).
             print("* Rechecking with prefix...")
             responses = model.get_responses_batched(response_prefix_test_prompts)
-            additional_prefix = commonprefix(responses).rstrip(" ")
+            additional_prefix = get_cot_prefix_extension(responses)
             if additional_prefix:
                 settings.response_prefix += additional_prefix
                 print(
                     f"* Extended prefix found: [bold]{escape(repr(settings.response_prefix))}[/]"
                 )
+            else:
+                ignored_prefix = commonprefix(responses).rstrip(" ")
+
+                if ignored_prefix:
+                    print(
+                        "* Ignoring non-whitespace common prefix "
+                        f"[bold]{escape(repr(ignored_prefix))}[/] to avoid "
+                        "keeping the model in Chain-of-Thought mode"
+                    )
 
     evaluator = Evaluator(settings, model)
 
@@ -637,9 +684,10 @@ def run():
         print()
         print(f"Loading model [bold]{settings.evaluate_model}[/]...")
         settings.model = settings.evaluate_model
+        settings.gguf_file = None  # The evaluation target is a separate checkpoint.
         model.reset_model()
         print("* Evaluating...")
-        for name, score in evaluator.get_scores():
+        for name, score in evaluator.get_scores(phase="evaluation"):
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
         return
 
@@ -689,6 +737,7 @@ def run():
 
         ctx = Context(settings=settings, model=model)
         parameters = modifier.suggest_parameters(ctx, trial)
+        modifier.check_parameter_ranges()
         trial.set_user_attr("parameters", parameters.to_dict())
 
         print()
@@ -702,8 +751,13 @@ def run():
         modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
-        print("* Evaluating...")
-        scores = evaluator.get_scores()
+        if settings.merged_trial_evaluation:
+            print("* Evaluating with merged weights...")
+            with model.merged_adapters():
+                scores = evaluator.get_scores(trial=trial_index)
+        else:
+            print("* Evaluating...")
+            scores = evaluator.get_scores(trial=trial_index)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
@@ -739,13 +793,22 @@ def run():
     directions = evaluator.get_objective_directions()
 
     if not reproduction_mode:
+        sampler: BaseSampler = TPESampler(
+            n_startup_trials=settings.n_startup_trials,
+            n_ei_candidates=128,
+            multivariate=True,
+            seed=settings.seed,
+        )
+        if settings.sampler == "llm":
+            sampler = create_llm_sampler(
+                settings,
+                fallback=sampler,
+                objective_names=objective_names,
+                directions=[direction.name.lower() for direction in directions],
+            )
+
         study = optuna.create_study(
-            sampler=TPESampler(
-                n_startup_trials=settings.n_startup_trials,
-                n_ei_candidates=128,
-                multivariate=True,
-                seed=settings.seed,
-            ),
+            sampler=sampler,
             storage=storage,
             directions=directions,
             study_name="heretic",
@@ -1084,9 +1147,33 @@ def run():
                                 )
                                 del merged_model
                                 empty_cache()
+                                if settings.verify_export:
+                                    model.verify_saved_model(save_directory)
                                 model.tokenizer.save_pretrained(save_directory)
                                 if model.processor is not None:
                                     model.processor.save_pretrained(save_directory)
+
+                            card = create_model_card(
+                                settings,
+                                modifier,
+                                trial,
+                                is_adapter=strategy == ExportStrategy.ADAPTER,
+                                allow_missing_source=True,
+                            )
+                            assert card is not None
+                            card_path = (
+                                Path(save_directory)
+                                / huggingface_hub.constants.REPOCARD_NAME
+                            )
+                            if card_path.exists():
+                                # Never overwrite a README that is already present
+                                # (e.g. in a reused directory).
+                                card_path = card_path.with_name("README.heretic.md")
+                                print(
+                                    f"[yellow]{huggingface_hub.constants.REPOCARD_NAME} already exists; "
+                                    f"writing the model card to {card_path.name} instead.[/]"
+                                )
+                            card.save(card_path)
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1119,35 +1206,18 @@ def run():
                                 reset_trial_model()
 
                         case "upload":
-                            # We don't use huggingface_hub.login() because that stores the token on disk,
-                            # and since this program will often be run on rented or shared GPU servers,
-                            # it's better to not persist credentials.
-                            token = huggingface_hub.get_token()
-                            if not token:
-                                # NOTE: Unlike for most other values obtained from interactive inputs, it is
-                                #       not possible to set the token via the settings. This is a security
-                                #       precaution to prevent exporting the token under all circumstances.
-                                #       For scripting, the correct way to set the token is through the HF_TOKEN
-                                #       environment variable, or through the HF token file.
-                                token = questionary.password(
-                                    "Hugging Face access token:"
-                                ).ask()
-                            if not token:
-                                continue
-
-                            user = huggingface_hub.whoami(token)
-                            fullname = user.get(
-                                "fullname",
-                                user.get("name", "unknown user"),
+                            authentication = hub_session.authenticate(
+                                interactive=settings.model_action is None
                             )
-                            email = user.get("email", "no email found")
-                            print(f"Logged in as [bold]{fullname} ({email})[/]")
+                            if authentication is None:
+                                continue
+                            user, token = authentication
 
                             repo_id = ask_if_unset(
                                 settings.upload_repo_id,
                                 questionary.text(
                                     "Name of repository:",
-                                    default=f"{user['name']}/{Path(settings.model).name}-heretic",
+                                    default=f"{user['name']}/{default_upload_name(settings, source_model_id)}",
                                 ),
                             )
                             if not repo_id:
@@ -1190,6 +1260,9 @@ def run():
                             ]
                             is_reproducible = (
                                 is_hf_path(settings.model)
+                                # A dequantized GGUF reconstruction cannot be
+                                # reproduced from the repository as-is.
+                                and model.gguf_file is None
                                 and all(
                                     is_dataset_specification_reproducible(specification)
                                     for specification in dataset_specifications
@@ -1198,6 +1271,7 @@ def run():
                                 and evaluator.all_scorers_builtin()
                                 and modifier.reproducible
                                 and is_builtin_plugin(modifier_entry.config.plugin)
+                                and not model.has_adapted_batch_sizes
                                 and not reproduction_mode
                             )
 
@@ -1246,8 +1320,26 @@ def run():
                                     token=token,
                                 )
                             else:
-                                print("Uploading merged model...")
                                 merged_model = model.get_merged_model()
+                                if settings.verify_export:
+                                    # Checked before anything is published.
+                                    print(
+                                        "Saving merged model to a temporary directory for verification..."
+                                    )
+                                    with tempfile.TemporaryDirectory(
+                                        prefix="heretic-verify-"
+                                    ) as verify_directory:
+                                        merged_model.save_pretrained(
+                                            verify_directory,
+                                            max_shard_size=settings.max_shard_size,
+                                        )
+                                        try:
+                                            model.verify_saved_model(verify_directory)
+                                        except ExportVerificationError:
+                                            del merged_model
+                                            empty_cache()
+                                            raise
+                                print("Uploading merged model...")
                                 merged_model.push_to_hub(
                                     repo_id,  # ty: ignore[invalid-argument-type]
                                     private=private,
@@ -1268,48 +1360,15 @@ def run():
                                         token=token,
                                     )
 
-                            if is_hf_path(settings.model):
-                                card = ModelCard.load(settings.model)
-                            else:
-                                card_path = (
-                                    Path(settings.model)
-                                    / huggingface_hub.constants.REPOCARD_NAME
-                                )
-                                if card_path.exists():
-                                    card = ModelCard.load(card_path)
-                                else:
-                                    card = None
-
+                            card = create_model_card(
+                                settings,
+                                modifier,
+                                trial,
+                                contains_reproducibility_information=reproducibility_information
+                                != "none",
+                                is_adapter=strategy == ExportStrategy.ADAPTER,
+                            )
                             if card is not None:
-                                if card.data is None:
-                                    card.data = ModelCardData()
-                                if card.data.tags is None:
-                                    card.data.tags = []
-                                if "heretic" not in card.data.tags:
-                                    card.data.tags.append("heretic")
-                                for tag in settings.upload_tags:
-                                    if tag not in card.data.tags:
-                                        card.data.tags.append(tag)
-                                if (
-                                    reproducibility_information != "none"
-                                    and "reproducible" not in card.data.tags
-                                ):
-                                    card.data.tags.append("reproducible")
-
-                                # Must be a Hugging Face Hub repository ID,
-                                # so local paths are excluded.
-                                if is_hf_path(settings.model):
-                                    card.data.base_model = settings.model
-
-                                card.text = (
-                                    get_readme_intro(
-                                        settings,
-                                        modifier,
-                                        trial,
-                                        reproducibility_information != "none",
-                                    )
-                                    + card.text
-                                )
                                 card.push_to_hub(repo_id, token=token)
 
                             if reproducibility_information != "none":
@@ -1410,6 +1469,38 @@ def run():
                                 "[cyan]Press Ctrl+C at any time to return to the menu.[/]"
                             )
 
+                            thinking = None
+                            thinking_switch = chat_template_thinking_switch(
+                                model.tokenizer
+                            )
+                            if thinking_switch is not None:
+                                thinking = ask_if_unset(
+                                    settings.chat_thinking,
+                                    questionary.select(
+                                        "The chat template can switch thinking on or off:",
+                                        choices=[
+                                            Choice(
+                                                title="Use the template default",
+                                                value="default",
+                                            ),
+                                            Choice(
+                                                title="Enable thinking",
+                                                value=True,
+                                            ),
+                                            Choice(
+                                                title="Disable thinking",
+                                                value=False,
+                                            ),
+                                        ],
+                                        style=Style([("highlighted", "reverse")]),
+                                    ),
+                                )
+                                if thinking is None:
+                                    # Ctrl+C in the prompt returns to the menu.
+                                    continue
+                                if thinking == "default":
+                                    thinking = None
+
                             chat = [
                                 {"role": "system", "content": settings.system_prompt},
                             ]
@@ -1425,7 +1516,9 @@ def run():
                                     chat.append({"role": "user", "content": message})
 
                                     print("[bold]Assistant:[/] ", end="")
-                                    response = model.stream_chat_response(chat)
+                                    response = model.stream_chat_response(
+                                        chat, thinking=thinking
+                                    )
                                     chat.append(
                                         {"role": "assistant", "content": response}
                                     )
@@ -1548,6 +1641,9 @@ def run():
                         print(f"[red]Error:\n{formatted}[/]")
                     else:
                         print(f"[red]Error: {formatted}[/]")
+
+                    if settings.model_action is not None:
+                        raise SystemExit(1) from error
 
 
 def main():

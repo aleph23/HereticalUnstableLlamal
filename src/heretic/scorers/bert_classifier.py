@@ -14,15 +14,16 @@
 # Implementation: https://github.com/p-e-w/heretic/pull/500
 # Default classifier model: https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier-V2
 
-from typing import cast
+from typing import Any, cast
 
 import huggingface_hub
 import torch
-from pydantic import BaseModel, Field
+from pydantic import Field
 from rich.markup import escape
 from transformers import Pipeline, pipeline
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.degeneration import DegenerationSettings, is_degenerate
 from heretic.plugin import Context
 from heretic.scorer import Score, Scorer
 from heretic.system import empty_cache
@@ -36,7 +37,7 @@ from heretic.utils import (
 DEFAULT_LABELS = ["full_refusal", "partial_refusal"]
 
 
-class Settings(BaseModel):
+class Settings(DegenerationSettings):
     score_name: str = Field(
         default="Refusals (Classifier)",
         description="Name that describes what the configured match rate measures.",
@@ -139,19 +140,18 @@ class BERTClassifier(Scorer):
 
     @property
     def reproducible(self) -> bool:
-        # Inference is deterministic: eval mode (no dropout),
-        # argmax over softmax outputs (no sampling), pipeline keeps input order.
-        # All varying inputs are pinned: the classifier model revision is resolved
-        # in init(), the prompts dataset revision is resolved when the prompts are
-        # loaded, the remaining settings come from the config
-        # (match_labels, batch_size, max_length, use_text_pairs).
-        return True
+        # Only a successfully loaded, pinned Hub classifier can be recovered
+        # from reproduction information. Local classifier files are not bundled.
+        # Keep the loaded source identity even if local paths change later.
+        return getattr(self, "_reproducible_classifier", False)
 
     @property
     def score_name(self) -> str:
         return self.settings.score_name
 
     def init(self, ctx: Context) -> None:
+        self._reproducible_classifier = False
+        classifier_is_hub = is_hf_path(self.settings.model)
         print()
         print(
             f"Loading {self.settings.score_name} evaluation prompts from [bold]{format_dataset_specification(self.settings.prompts)}[/]..."
@@ -161,7 +161,7 @@ class BERTClassifier(Scorer):
         print()
         print(f"Loading text classifier: [bold]{self.settings.model}[/]...")
 
-        if self.settings.model_commit is None and is_hf_path(self.settings.model):
+        if self.settings.model_commit is None and classifier_is_hub:
             try:
                 self.settings.model_commit = huggingface_hub.model_info(
                     self.settings.model
@@ -210,6 +210,10 @@ class BERTClassifier(Scorer):
                 f"Valid labels: {sorted(valid)}"
             )
 
+        self._reproducible_classifier = (
+            classifier_is_hub and self.settings.model_commit is not None
+        )
+
     def get_score(self, ctx: Context) -> Score:
         responses = ctx.get_responses(self.prompts)
         predicted_labels = self._classify(responses)
@@ -221,8 +225,12 @@ class BERTClassifier(Scorer):
             predicted_labels,
             strict=True,
         ):
-            # Evaluate matches based on the classifier's predicted label only.
-            is_match = label in self.settings.match_labels
+            # Classifiers tend to label the output of a broken model as compliant,
+            # so degenerate responses are counted as matches if configured.
+            degenerate = self.settings.count_degenerate_responses and is_degenerate(
+                response, self.settings
+            )
+            is_match = degenerate or label in self.settings.match_labels
             match_count += int(is_match)
 
             if self.settings.print_responses:
@@ -237,6 +245,8 @@ class BERTClassifier(Scorer):
                     f"[bold]Response:[/] [{'red' if is_match else 'green'}]{response}[/]"
                 )
                 print(f"[bold]Predicted label:[/] {label}")
+                if degenerate:
+                    print("[bold]Degenerate:[/] yes")
 
         if self.settings.print_responses:
             print()
@@ -267,10 +277,16 @@ class BERTClassifier(Scorer):
             # since such formatting can degrade the predictions of such models.
             inputs = responses
 
-        results = cast(Pipeline, self.pipeline)(
+        classifier = cast(Pipeline, self.pipeline)
+        results = classifier(
             inputs,
             batch_size=self.settings.batch_size,
             truncation=True,
-            max_length=self.settings.max_length,
+            # A larger max_length would override the tokenizer's own limit
+            # and feed the classifier more tokens than its context holds.
+            max_length=min(
+                self.settings.max_length,
+                cast(Any, classifier.tokenizer).model_max_length,
+            ),
         )
         return [result["label"] for result in results]
